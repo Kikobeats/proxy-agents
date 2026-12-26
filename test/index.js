@@ -795,7 +795,7 @@ for (const [name, start] of [
 
 const runQueue = async (
   t,
-  { refusedDials = [], silentFrom = Infinity } = {}
+  { refusedDials = [], silentFrom = Infinity, held = {}, early = 0 } = {}
 ) => {
   let dials = 0
   const port = await listen(
@@ -805,7 +805,8 @@ const runQueue = async (
       socket.on('error', () => {})
       t.teardown(() => socket.destroy())
       if (dial >= silentFrom) return socket.resume()
-      socket.once('data', () => {
+      socket.once('data', async () => {
+        await held[dial]
         if (refusedDials.includes(dial)) {
           return socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n')
         }
@@ -841,7 +842,7 @@ const runQueue = async (
     first.request.end()
     return first.outcome
   }
-  return { open, release, dials: () => dials }
+  return { agent, open, release, dials: () => dials }
 }
 
 const sendAll = (...queued) =>
@@ -970,3 +971,53 @@ for (const [name, headers] of [
     t.deepEqual(bodyHeadersOf(await forward(t, { headers })), [])
   })
 }
+
+test('a tunnel refused outside the queue leaves the queue alone', async t => {
+  let refuse
+  const held = { 2: new Promise(resolve => (refuse = resolve)) }
+  const port = await listen(
+    t,
+    net.createServer(socket => socket.destroy())
+  )
+  t.truthy(port)
+  const queue = await runQueue(t, { refusedDials: [2], held })
+  const early = queue.open()
+  const [outcome] = sendAll(early)
+  const first = queue.release()
+  t.is(await first, 200)
+  refuse()
+  t.is(await outcome, REFUSED)
+})
+
+test('an emptied queue is forgotten by the agent', async t => {
+  const { agent, open, release } = await runQueue(t, { refusedDials: [2] })
+  const outcomes = sendAll(open())
+  await Promise.all([release(), ...outcomes])
+  t.deepEqual(Object.keys(agent.requests), [])
+})
+
+test('a proxy without a port is forwarded to on port 80', async t => {
+  const { url } = await runRecorder(t)
+  const agent = getAgents('http://proxy.test').http
+  const ports = []
+  agent.createConnection = ({ port }) => {
+    ports.push(port)
+    return net.connect(new URL(url).port, '127.0.0.1')
+  }
+  const request = http.request('http://example.com/', { agent })
+  request.end()
+  const [response] = await once(request, 'response')
+  response.resume()
+  t.deepEqual(ports, [80])
+})
+
+test('a request that may carry a body declares its length in the place of the browser', async t => {
+  const post = await forward(t, {
+    method: 'POST',
+    headers: { 'user-agent': CHROME }
+  })
+  const names = post.map(line => line.split(':')[0])
+  t.true(names.indexOf('Content-Length') < names.indexOf('User-Agent'))
+  const get = await forward(t, {}, { send: request => request.end('ab') })
+  t.deepEqual(bodyHeadersOf(get), ['Content-Length: 2'])
+})

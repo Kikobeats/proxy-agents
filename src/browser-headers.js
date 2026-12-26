@@ -56,7 +56,7 @@ const rewriteHeaders = request => {
 }
 
 const takeBackRenderedHeader = request => {
-  const rawHeader = request.getHeaderNames().length === 0 ? request._header : ''
+  const rawHeader = request._header
   request._header = null
   request._headerSent = false
   request.outputData.length = 0
