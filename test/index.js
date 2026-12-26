@@ -793,7 +793,10 @@ for (const [name, start] of [
   })
 }
 
-const runQueue = async (t, { refusedDial, silentFrom = Infinity } = {}) => {
+const runQueue = async (
+  t,
+  { refusedDials = [], silentFrom = Infinity } = {}
+) => {
   let dials = 0
   const port = await listen(
     t,
@@ -803,7 +806,7 @@ const runQueue = async (t, { refusedDial, silentFrom = Infinity } = {}) => {
       t.teardown(() => socket.destroy())
       if (dial >= silentFrom) return socket.resume()
       socket.once('data', () => {
-        if (dial === refusedDial) {
+        if (refusedDials.includes(dial)) {
           return socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n')
         }
         socket.write('HTTP/1.1 200 OK\r\n\r\n')
@@ -853,14 +856,57 @@ test('every queued request gets its own tunnel', async t => {
   t.deepEqual(await Promise.all([release(), ...outcomes]), [200, 200, 200])
 })
 
-test('a refused tunnel does not stall the requests queued behind it', async t => {
-  const { open, release } = await runQueue(t, { refusedDial: 2 })
-  const outcomes = sendAll(open(), open())
+const REFUSED = 'The proxy responded with 502 Bad Gateway: '
+
+test('refused tunnels do not stall the requests queued behind them', async t => {
+  const { open, release } = await runQueue(t, { refusedDials: [2, 3] })
+  const outcomes = sendAll(open(), open(), open())
   t.deepEqual(await Promise.all([release(), ...outcomes]), [
     200,
-    'The proxy responded with 502 Bad Gateway: ',
+    REFUSED,
+    REFUSED,
     200
   ])
+})
+
+test('a refused tunnel does not stall an https queue', async t => {
+  let dials = 0
+  const port = await listen(
+    t,
+    net.createServer(socket => {
+      const status = ++dials === 2 ? '502 Bad Gateway' : '200 OK'
+      serveRaw([], { status })(socket)
+    })
+  )
+  const sitePort = await listen(
+    t,
+    tls.createServer(selfSigned, socket => {
+      socket.on('error', () => {})
+      socket.once('data', () =>
+        socket.end(
+          'HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n'
+        )
+      )
+    })
+  )
+  const agent = createAgents(new URL(`http://127.0.0.1:${port}`)).https
+  agent.maxSockets = 1
+  const open = () => {
+    const request = https.request(`https://127.0.0.1:${sitePort}/`, { agent })
+    const outcome = new Promise(resolve => {
+      request.on('error', error => resolve(error.message))
+      request.on('response', response => {
+        response.resume()
+        resolve(response.statusCode)
+      })
+    })
+    t.teardown(() => request.destroy())
+    return { request, outcome }
+  }
+  const first = open()
+  await once(first.request, 'socket')
+  const outcomes = sendAll(open(), open(), first)
+  t.deepEqual(await Promise.all(outcomes), [REFUSED, 200, 200])
 })
 
 test('a request destroyed while queued never reaches the proxy', async t => {
