@@ -7,6 +7,7 @@ const http = require('node:http')
 const tls = require('node:tls')
 
 const STATUS_OK = 200
+const TIMEOUT_SET = Symbol('timeoutSet')
 const HTTP_PORT = 80
 
 const authority = ({ host, port }) =>
@@ -27,26 +28,35 @@ const originForm = path => {
   return path.startsWith('/') ? path : `/${path}`
 }
 
-const watchRequestTimeout = (request, timeout) => {
+const hangUpError = () =>
+  Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' })
+
+const rememberTimeout = request => {
   const { setTimeout: setSocketTimeout } = request
-  let timer
-  const arm = delay => {
-    clearTimeout(timer)
-    if (delay) timer = setTimeout(() => request.emit('timeout'), delay)
-  }
   request.setTimeout = (delay, callback) => {
-    arm(delay)
+    request.timeout = delay
+    request.emit(TIMEOUT_SET)
     return setSocketTimeout.call(request, delay, callback)
   }
-  arm(timeout)
+}
+
+const watchRequestTimeout = request => {
+  let timer
+  const arm = () => {
+    clearTimeout(timer)
+    if (request.timeout) {
+      timer = setTimeout(() => request.emit('timeout'), request.timeout)
+    }
+  }
+  request.on(TIMEOUT_SET, arm)
+  arm()
   return () => {
     clearTimeout(timer)
-    request.setTimeout = setSocketTimeout
+    request.off(TIMEOUT_SET, arm)
   }
 }
 
 const destroyTogether = (request, connectRequest) => {
-  if (request.destroyed) return connectRequest.destroy()
   const { destroy } = request
   request.destroy = error => {
     connectRequest.destroy(error)
@@ -59,6 +69,8 @@ const openTunnel = (
   options,
   callback
 ) => {
+  const { pendingRequest } = options
+  if (pendingRequest.destroyed) return callback(hangUpError())
   const target = authority(options)
   const { request } = proxy.protocol === 'https:' ? https : http
   const { hostname } = urlToHttpOptions(proxy)
@@ -75,15 +87,12 @@ const openTunnel = (
     () => connectRequest.destroy(connectTimeoutError(connectTimeout)),
     connectTimeout
   )
-  const unwatchRequestTimeout = watchRequestTimeout(
-    options.pendingRequest,
-    options.timeout
-  )
+  const unwatchRequestTimeout = watchRequestTimeout(pendingRequest)
   const stopTimers = () => {
     clearTimeout(timer)
     unwatchRequestTimeout()
   }
-  destroyTogether(options.pendingRequest, connectRequest)
+  destroyTogether(pendingRequest, connectRequest)
 
   connectRequest.once(
     'connect',
@@ -125,7 +134,31 @@ const behindProxy = Agent =>
 const tunnelThrough = Agent =>
   class extends behindProxy(Agent) {
     addRequest (request, options) {
-      super.addRequest(request, { ...options, pendingRequest: request })
+      rememberTimeout(request)
+      super.addRequest(request, options)
+    }
+
+    createSocket (request, options, callback) {
+      super.createSocket(
+        request,
+        { ...options, pendingRequest: request },
+        (error, socket) => {
+          callback(error, socket)
+          if (error) this.serveNextAfter(request, options)
+        }
+      )
+    }
+
+    serveNextAfter (request, options) {
+      const name = this.getName(options)
+      const queue = this.requests[name]
+      if (queue?.[0] !== request) return
+      queue.shift()
+      if (queue.length === 0) return delete this.requests[name]
+      const [next] = queue
+      this.createSocket(next, options, (error, socket) =>
+        error ? next.onSocket(null, error) : socket.emit('free')
+      )
     }
 
     createConnection (options, callback) {

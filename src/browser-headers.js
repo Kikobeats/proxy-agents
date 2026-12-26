@@ -56,15 +56,21 @@ const rewriteHeaders = request => {
 }
 
 const takeBackRenderedHeader = request => {
-  const rendered = request._header
+  const rawHeader = request.getHeaderNames().length === 0 ? request._header : ''
   request._header = null
   request._headerSent = false
   request.outputData.length = 0
   request.outputSize = 0
-  if (request.getHeaderNames().length > 0) return
-  for (const line of rendered.split('\r\n').slice(1, -2)) {
-    const colon = line.indexOf(': ')
-    request.appendHeader(line.slice(0, colon), line.slice(colon + 2))
+  return () => {
+    const agentNames = new Set(request.getHeaderNames())
+    for (const line of rawHeader.split('\r\n').slice(1, -2)) {
+      const colon = line.indexOf(': ')
+      const name = line.slice(0, colon)
+      if (!agentNames.has(name.toLowerCase())) {
+        request.appendHeader(name, line.slice(colon + 2))
+      }
+    }
+    request._implicitHeader()
   }
 }
 
@@ -75,10 +81,10 @@ const sendBrowserHeaders = agent => {
       rewriteHeaders(request)
       return storeHeader.apply(request, args)
     }
-    const isRenderedEarly = request._header !== null
-    if (isRenderedEarly) takeBackRenderedHeader(request)
+    const renderAgain =
+      request._header === null ? undefined : takeBackRenderedHeader(request)
     addRequest(request, options)
-    if (isRenderedEarly) request._implicitHeader()
+    renderAgain?.()
   }
   return agent
 }

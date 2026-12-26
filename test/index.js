@@ -14,6 +14,7 @@ const tls = require('node:tls')
 
 const { toBrowserCase } = require('../src/browser-headers')
 const { basicAuth } = require('../src/proxy-url')
+const { HttpTunnelAgent } = require('../src/tunnel')
 const createAgents = require('../src')
 const selfSigned = require('./helpers/self-signed')
 
@@ -669,11 +670,23 @@ test('a request that expects to continue is forwarded once, with browser headers
 })
 
 test('headers given as an array are forwarded with browser names', async t => {
-  const headers = ['host', 'example.com', 'x-a', '1', 'x-a', '2']
+  const headers = [
+    'host',
+    'example.com',
+    'x-a',
+    '1',
+    'x-a',
+    '2',
+    'proxy-authorization',
+    'Basic bm9wZQ=='
+  ]
   const sent = await forward(t, { headers })
   t.is(sent[0], 'GET http://example.com/a HTTP/1.1')
   t.true(sent.includes('Host: example.com'))
-  t.true(sent.includes(`Proxy-Authorization: ${BASIC_AUTH}`))
+  t.deepEqual(
+    sent.filter(line => line.startsWith('Proxy-Authorization:')),
+    [`Proxy-Authorization: ${BASIC_AUTH}`]
+  )
   t.deepEqual(
     sent.filter(line => line.startsWith('x-a')),
     ['x-a: 1', 'x-a: 2']
@@ -780,35 +793,97 @@ for (const [name, start] of [
   })
 }
 
-test('a request destroyed while it waits for a socket does not keep the proxy', async t => {
+const runQueue = async (t, { refusedDial, silentFrom = Infinity } = {}) => {
   let dials = 0
-  const closed = []
   const port = await listen(
     t,
     net.createServer(socket => {
+      const dial = ++dials
       socket.on('error', () => {})
       t.teardown(() => socket.destroy())
-      closed.push(once(socket, 'close'))
-      if (++dials > 1) return socket.resume()
+      if (dial >= silentFrom) return socket.resume()
       socket.once('data', () => {
+        if (dial === refusedDial) {
+          return socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n')
+        }
         socket.write('HTTP/1.1 200 OK\r\n\r\n')
-        socket.once('data', () => socket.end())
+        socket.once('data', () =>
+          socket.end(
+            'HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n'
+          )
+        )
       })
     })
   )
-  const tunnel = createAgents(new URL(`http://127.0.0.1:${port}`)).https
-  tunnel.maxSockets = 1
-  const first = https.request('https://example.com/', { agent: tunnel })
-  first.on('error', () => {})
-  await once(first, 'socket')
-  const second = https.request('https://example.com/', { agent: tunnel })
-  second.on('error', () => {})
-  second.destroy()
-  const failed = new Promise(resolve => second.once('close', resolve))
-  first.destroy()
-  await failed
-  await new Promise(resolve => setTimeout(resolve, 100))
-  t.is(dials, 1)
+  const agent = new HttpTunnelAgent({
+    proxy: new URL(`http://127.0.0.1:${port}`),
+    connectTimeout: 2000
+  })
+  agent.maxSockets = 1
+  const open = () => {
+    const request = http.request('http://example.com/', { agent })
+    const outcome = new Promise(resolve => {
+      request.on('error', error => resolve(error.message))
+      request.on('response', response => {
+        response.resume()
+        response.on('end', () => resolve(response.statusCode))
+      })
+    })
+    t.teardown(() => request.destroy())
+    return { request, outcome }
+  }
+  const first = open()
+  await once(first.request, 'socket')
+  const release = () => {
+    first.request.end()
+    return first.outcome
+  }
+  return { open, release, dials: () => dials }
+}
+
+const sendAll = (...queued) =>
+  queued.map(({ request, outcome }) => {
+    request.end()
+    return outcome
+  })
+
+test('every queued request gets its own tunnel', async t => {
+  const { open, release } = await runQueue(t)
+  const outcomes = sendAll(open(), open())
+  t.deepEqual(await Promise.all([release(), ...outcomes]), [200, 200, 200])
+})
+
+test('a refused tunnel does not stall the requests queued behind it', async t => {
+  const { open, release } = await runQueue(t, { refusedDial: 2 })
+  const outcomes = sendAll(open(), open())
+  t.deepEqual(await Promise.all([release(), ...outcomes]), [
+    200,
+    'The proxy responded with 502 Bad Gateway: ',
+    200
+  ])
+})
+
+test('a request destroyed while queued never reaches the proxy', async t => {
+  const { open, release, dials } = await runQueue(t)
+  const [gone, next] = [open(), open()]
+  gone.request.destroy()
+  const [outcome] = sendAll(next)
+  t.deepEqual(await Promise.all([release(), gone.outcome, outcome]), [
+    200,
+    'socket hang up',
+    200
+  ])
+  t.is(dials(), 2)
+})
+
+test('a queued request is told of a timeout set while it waited', async t => {
+  const { open, release } = await runQueue(t, { silentFrom: 2 })
+  const { request } = open()
+  request.setTimeout(100)
+  request.end()
+  await release()
+  await once(request, 'timeout')
+  t.pass()
 })
 
 for (const [name, headers] of [
