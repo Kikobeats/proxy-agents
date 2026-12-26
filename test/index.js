@@ -951,3 +951,22 @@ for (const [name, headers] of [
     t.is(sent.filter(line => line.startsWith('GET ')).length, 1)
   })
 }
+
+test('a request aborted before it starts fails with the abort', async t => {
+  const agent = getAgents('http://127.0.0.1:1').https
+  const request = https.request('https://example.com/', {
+    agent,
+    signal: AbortSignal.abort()
+  })
+  const [error] = await once(request, 'error')
+  t.is(error.name, 'AbortError')
+})
+
+for (const [name, headers] of [
+  ['that expects to continue', { expect: '100-continue' }],
+  ['with its headers in an array', ['host', 'example.com']]
+]) {
+  test(`a request without a body ${name} is not framed as chunked`, async t => {
+    t.deepEqual(bodyHeadersOf(await forward(t, { headers })), [])
+  })
+}

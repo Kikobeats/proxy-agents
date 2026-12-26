@@ -61,6 +61,7 @@ const takeBackRenderedHeader = request => {
   request._headerSent = false
   request.outputData.length = 0
   request.outputSize = 0
+  request._removedTE ||= !request.useChunkedEncodingByDefault
   return () => {
     const agentNames = new Set(request.getHeaderNames())
     for (const line of rawHeader.split('\r\n').slice(1, -2)) {

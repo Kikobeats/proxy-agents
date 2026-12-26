@@ -28,9 +28,6 @@ const originForm = path => {
   return path.startsWith('/') ? path : `/${path}`
 }
 
-const hangUpError = () =>
-  Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' })
-
 const rememberTimeout = request => {
   const { setTimeout: setSocketTimeout } = request
   request.setTimeout = (delay, callback) => {
@@ -70,7 +67,6 @@ const openTunnel = (
   callback
 ) => {
   const { pendingRequest } = options
-  if (pendingRequest.destroyed) return callback(hangUpError())
   const target = authority(options)
   const { request } = proxy.protocol === 'https:' ? https : http
   const { hostname } = urlToHttpOptions(proxy)
@@ -139,6 +135,10 @@ const tunnelThrough = Agent =>
     }
 
     createSocket (request, options, callback) {
+      if (request.destroyed) {
+        request.onSocket(null)
+        return this.serveNextAfter(request, options)
+      }
       super.createSocket(
         request,
         { ...options, pendingRequest: request },
