@@ -837,12 +837,13 @@ const runQueue = async (
     return { request, outcome }
   }
   const first = open()
+  const opening = Array.from({ length: early }, open)
   await once(first.request, 'socket')
   const release = () => {
     first.request.end()
     return first.outcome
   }
-  return { agent, open, release, dials: () => dials }
+  return { agent, open, opening, release, dials: () => dials }
 }
 
 const sendAll = (...queued) =>
@@ -975,18 +976,16 @@ for (const [name, headers] of [
 test('a tunnel refused outside the queue leaves the queue alone', async t => {
   let refuse
   const held = { 2: new Promise(resolve => (refuse = resolve)) }
-  const port = await listen(
-    t,
-    net.createServer(socket => socket.destroy())
-  )
-  t.truthy(port)
-  const queue = await runQueue(t, { refusedDials: [2], held })
-  const early = queue.open()
-  const [outcome] = sendAll(early)
-  const first = queue.release()
-  t.is(await first, 200)
+  const { open, opening, release } = await runQueue(t, {
+    refusedDials: [2],
+    held,
+    early: 1
+  })
+  const [refused] = sendAll(...opening)
+  const [queued] = sendAll(open())
   refuse()
-  t.is(await outcome, REFUSED)
+  t.is(await refused, REFUSED)
+  t.deepEqual(await Promise.all([release(), queued]), [200, 200])
 })
 
 test('an emptied queue is forgotten by the agent', async t => {
