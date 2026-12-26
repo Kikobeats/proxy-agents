@@ -81,11 +81,8 @@ const acceptTunnel =
     ({ statusCode, statusMessage }, socket, head) => {
       if (head.length > 0 || statusCode !== STATUS_OK) {
         socket.destroy()
-        return callback(
-          new Error(
-          `The proxy responded with ${statusCode} ${statusMessage}: ${head}`
-          )
-        )
+        const answer = `${statusCode} ${statusMessage}: ${head}`
+        return callback(new Error(`The proxy responded with ${answer}`))
       }
       callback(
         undefined,
