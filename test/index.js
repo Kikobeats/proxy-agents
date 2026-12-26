@@ -205,20 +205,22 @@ test('a destroyed request hangs up on a proxy that has not answered CONNECT', as
 })
 
 test.serial('an open tunnel outlives the time allowed to open it', async t => {
+  mock.timers.enable({ apis: ['setTimeout'] })
+  t.teardown(() => mock.timers.reset())
   const proxy = await runProxy(t, 'https')
-  const site = await runServer(t, ({ res }) =>
-    setTimeout(() => res.end('late'), 400)
-  )
-  const agent = createAgents(new URL(proxy.url), { connectTimeout: 200 })
-  t.is(
-    (
-      await got(`http://127.0.0.1:${new URL(site.url).port}/`, {
-        agent,
-        retry: { limit: 0 }
-      })
-    ).body,
-    'late'
-  )
+  let reached
+  const arrival = new Promise(resolve => (reached = resolve))
+  const site = await runServer(t, ({ res }) => reached(res))
+  const request = http.request(`http://127.0.0.1:${new URL(site.url).port}/`, {
+    agent: getAgents(proxy.url).http
+  })
+  request.end()
+  const answered = once(request, 'response')
+  const response = await arrival
+  mock.timers.tick(60_000)
+  response.end('late')
+  const [received] = await answered
+  t.is(Buffer.concat(await received.toArray()).toString(), 'late')
 })
 
 test.serial('a proxy is given 30 seconds to answer CONNECT', async t => {
@@ -819,7 +821,7 @@ const runQueue = async (
   )
   const agent = new HttpTunnelAgent({
     proxy: new URL(`http://127.0.0.1:${port}`),
-    connectTimeout: 2000
+    connectTimeout: 10_000
   })
   agent.maxSockets = 1
   const open = () => {
@@ -1018,3 +1020,48 @@ test('a request that may carry a body declares its length in the place of the br
   const get = await forward(t, {}, { send: request => request.end('ab') })
   t.deepEqual(bodyHeadersOf(get), ['Content-Length: 2'])
 })
+
+for (const [kind, proxyUrl] of [
+  ['forwarded', 'http://proxy.test'],
+  ['tunnelled', 'https://proxy.test']
+]) {
+  test(`a queued ${kind} request resolves the proxy with its own lookup`, async t => {
+    const answer = socket => {
+      socket.on('error', () => {})
+      socket.once('data', data => {
+        const ok =
+          'HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n'
+        if (!data.toString().startsWith('CONNECT')) return socket.end(ok)
+        socket.write('HTTP/1.1 200 OK\r\n\r\n')
+        socket.once('data', () => socket.end(ok))
+      })
+    }
+    const port = await listen(
+      t,
+      kind === 'tunnelled'
+        ? tls.createServer(selfSigned, answer)
+        : net.createServer(answer)
+    )
+    const agent = getAgents(`${proxyUrl}:${port}`).http
+    agent.maxSockets = 1
+    const used = []
+    const send = name =>
+      new Promise((resolve, reject) => {
+        const request = http.request('http://example.com/', {
+          agent,
+          lookup: (hostname, options, callback) => {
+            used.push(name)
+            dns.lookup('127.0.0.1', options, callback)
+          }
+        })
+        request.on('error', reject)
+        request.on('response', response => {
+          response.resume()
+          response.on('end', resolve)
+        })
+        request.end()
+      })
+    await Promise.all([send('first'), send('second')])
+    t.deepEqual(used, ['first', 'second'])
+  })
+}

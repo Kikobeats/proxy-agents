@@ -8,6 +8,7 @@ const tls = require('node:tls')
 
 const STATUS_OK = 200
 const TIMEOUT_SET = Symbol('timeoutSet')
+const OWN_OPTIONS = Symbol('ownOptions')
 const HTTP_PORT = 80
 
 const authority = ({ host, port }) =>
@@ -126,6 +127,19 @@ const behindProxy = Agent =>
       this.authorization = authorization
       this.connectTimeout = connectTimeout
     }
+
+    addRequest (request, options) {
+      request[OWN_OPTIONS] = options
+      super.addRequest(request, options)
+    }
+
+    createSocket (request, options, callback) {
+      super.createSocket(
+        request,
+        { ...request[OWN_OPTIONS], pendingRequest: request },
+        callback
+      )
+    }
   }
 
 const tunnelThrough = Agent =>
@@ -140,14 +154,10 @@ const tunnelThrough = Agent =>
         request.onSocket(null)
         return this.serveNextAfter(request, options)
       }
-      super.createSocket(
-        request,
-        { ...options, pendingRequest: request },
-        (error, socket) => {
-          callback(error, socket)
-          if (error) this.serveNextAfter(request, options)
-        }
-      )
+      super.createSocket(request, options, (error, socket) => {
+        callback(error, socket)
+        if (error) this.serveNextAfter(request, options)
+      })
     }
 
     serveNextAfter (request, options) {
