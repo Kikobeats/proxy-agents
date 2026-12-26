@@ -1,0 +1,595 @@
+'use strict'
+
+const { default: got } = require('got')
+const { default: test } = require('ava')
+const { once } = require('node:events')
+const { mock } = require('node:test')
+const https = require('node:https')
+const http = require('node:http')
+const dns = require('node:dns')
+const net = require('node:net')
+const tls = require('node:tls')
+
+const { basicAuth, getPort } = require('../src/proxy-url')
+const createAgents = require('../src')
+const selfSigned = require('./helpers/self-signed')
+
+const getAgents = proxyUrl => createAgents(new URL(proxyUrl))
+
+const CREDENTIALS = 'user%40mail:p%3Ass'
+const BASIC_AUTH = `Basic ${Buffer.from('user@mail:p:ss').toString('base64')}`
+const CHROME =
+  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36'
+
+tls.setDefaultCACertificates([
+  ...tls.getCACertificates('default'),
+  selfSigned.cert
+])
+
+const listen = async (t, server) => {
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.teardown(() => server.close())
+  return server.address().port
+}
+
+const runServer = async (t, handler) => {
+  const server = http.createServer((req, res) => handler({ req, res }))
+  return { url: `http://127.0.0.1:${await listen(t, server)}` }
+}
+
+const pipeBoth = (one, other) => {
+  one.on('error', () => other.destroy())
+  other.on('error', () => one.destroy())
+  one.pipe(other).pipe(one)
+}
+
+const serveRaw =
+  (received, { status = '200 OK' } = {}) =>
+    socket => {
+      socket.on('error', () => {})
+      socket.once('data', data => {
+        const text = data.toString()
+        received.push(text)
+        if (!text.startsWith('CONNECT')) {
+          return socket.end('HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok')
+        }
+        if (status !== '200 OK') return socket.end(`HTTP/1.1 ${status}\r\n\r\n`)
+        const upstream = net.connect(
+          text.split(' ')[1].split(':')[1],
+          '127.0.0.1',
+          () => {
+            socket.write('HTTP/1.1 200 OK\r\n\r\n')
+            pipeBoth(socket, upstream)
+          }
+        )
+      })
+    }
+
+const runProxy = async (
+  t,
+  protocol,
+  { credentials = `${CREDENTIALS}@`, ...options } = {}
+) => {
+  const received = []
+  const handler = serveRaw(received, options)
+  const server =
+    protocol === 'https'
+      ? tls.createServer(selfSigned, handler)
+      : net.createServer(handler)
+  return {
+    received,
+    url: `${protocol}://${credentials}127.0.0.1:${await listen(t, server)}`
+  }
+}
+
+const runSecureSite = async t => {
+  const received = []
+  const port = await listen(t, tls.createServer(selfSigned, serveRaw(received)))
+  return {
+    received,
+    host: `127.0.0.1:${port}`,
+    url: `https://127.0.0.1:${port}/path?q=1`
+  }
+}
+
+const through = (proxy, url, options) =>
+  got(url, {
+    agent: getAgents(proxy.url),
+    headers: { 'user-agent': CHROME },
+    retry: { limit: 0 },
+    ...options
+  })
+
+const lines = text => text.split('\r\n')
+
+const sendRaw = async (
+  t,
+  prepare,
+  { protocol = 'http', configure = () => {} } = {}
+) => {
+  const proxy = await runProxy(t, protocol)
+  const agent = getAgents(proxy.url).http
+  configure(agent)
+  const request = http.request('http://example.com/', { agent, method: 'POST' })
+  request.on('error', () => {})
+  t.teardown(() => request.destroy())
+  prepare(request)
+  while (!proxy.received.length) { await new Promise(resolve => setTimeout(resolve, 5)) }
+  return lines(proxy.received[0])
+}
+
+for (const target of ['http', 'https']) {
+  test(`the proxy of an ${target} request is named by the lookup of the request`, async t => {
+    const proxy = await runProxy(t, 'http')
+    const { url } =
+      target === 'https'
+        ? await runSecureSite(t)
+        : { url: 'http://example.com/' }
+    const named = proxy.url.replace('127.0.0.1', 'proxy.test')
+    const dnsLookup = (hostname, options, callback) =>
+      dns.lookup('127.0.0.1', options, callback)
+    t.is((await through({ url: named }, url, { dnsLookup })).body, 'ok')
+  })
+}
+
+const runSilentProxy = async t => {
+  const connections = []
+  const port = await listen(
+    t,
+    net.createServer(socket => {
+      socket.on('error', () => {})
+      socket.resume()
+      connections.push(once(socket, 'close'))
+      t.teardown(() => socket.destroy())
+    })
+  )
+  return { connections, url: new URL(`http://127.0.0.1:${port}`) }
+}
+
+test('a proxy that never answers CONNECT fails the request and is hung up on', async t => {
+  const { connections, url } = await runSilentProxy(t)
+  const agent = createAgents(url, { connectTimeout: 200 })
+  const error = await t.throwsAsync(
+    got('https://example.com/', { agent, retry: { limit: 0 } })
+  )
+  t.is(error.code, 'ETIMEDOUT')
+  t.regex(error.message, /The proxy did not answer CONNECT in 200ms/)
+  await connections[0]
+})
+
+test('a request past its own timeout fails then, and the proxy is hung up on', async t => {
+  const { connections, url } = await runSilentProxy(t)
+  const agent = createAgents(url)
+  const error = await t.throwsAsync(
+    got('https://example.com/', {
+      agent,
+      retry: { limit: 0 },
+      timeout: { request: 100 }
+    })
+  )
+  t.is(error.name, 'TimeoutError')
+  t.regex(error.message, /Timeout awaiting 'request' for 100ms/)
+  await connections[0]
+})
+
+test('an aborted request hangs up on a proxy that has not answered CONNECT', async t => {
+  const { connections, url } = await runSilentProxy(t)
+  const controller = new AbortController()
+  const pending = got('https://example.com/', {
+    agent: createAgents(url),
+    retry: { limit: 0 },
+    signal: controller.signal
+  })
+  setTimeout(() => controller.abort(), 100)
+  await t.throwsAsync(pending, { name: 'AbortError' })
+  await connections[0]
+})
+
+test('a destroyed request hangs up on a proxy that has not answered CONNECT', async t => {
+  const { connections, url } = await runSilentProxy(t)
+  const request = https.request('https://example.com/', {
+    agent: createAgents(url).https
+  })
+  setTimeout(() => request.destroy(), 100)
+  const [error] = await once(request, 'error')
+  t.is(error.code, 'ECONNRESET')
+  await connections[0]
+})
+
+test('an open tunnel outlives the time allowed to open it', async t => {
+  const proxy = await runProxy(t, 'https')
+  const site = await runServer(t, ({ res }) =>
+    setTimeout(() => res.end('late'), 400)
+  )
+  const agent = createAgents(new URL(proxy.url), { connectTimeout: 200 })
+  t.is(
+    (
+      await got(`http://127.0.0.1:${new URL(site.url).port}/`, {
+        agent,
+        retry: { limit: 0 }
+      })
+    ).body,
+    'late'
+  )
+})
+
+test.serial('a proxy is given 30 seconds to answer CONNECT', async t => {
+  const { url } = await runSilentProxy(t)
+  mock.timers.enable({ apis: ['setTimeout'] })
+  t.teardown(() => mock.timers.reset())
+  const request = https.request('https://example.com/', {
+    agent: createAgents(url).https
+  })
+  const failures = []
+  request.on('error', error => failures.push(error.code))
+  const failed = once(request, 'error')
+  mock.timers.tick(29_999)
+  t.deepEqual(failures, [])
+  mock.timers.tick(1)
+  await failed
+  t.deepEqual(failures, ['ETIMEDOUT'])
+})
+
+const pendingTimers = () =>
+  process.getActiveResourcesInfo().filter(resource => resource === 'Timeout')
+    .length
+
+test.serial('an open tunnel leaves no timer behind', async t => {
+  const proxy = await runProxy(t, 'http')
+  const site = await runSecureSite(t)
+  const before = pendingTimers()
+  t.is((await through(proxy, site.url)).body, 'ok')
+  t.is(pendingTimers(), before)
+})
+
+test.serial('a tunnel the proxy drops leaves no timer behind', async t => {
+  const port = await listen(
+    t,
+    net.createServer(socket => socket.destroy())
+  )
+  const before = pendingTimers()
+  await t.throwsAsync(
+    through({ url: `http://127.0.0.1:${port}` }, 'https://example.com/'),
+    {
+      message: /socket hang up|ECONNRESET/
+    }
+  )
+  t.is(pendingTimers(), before)
+})
+
+test('destroying a request over an open tunnel closes the tunnel', async t => {
+  const proxy = await runProxy(t, 'http')
+  let closed
+  const port = await listen(
+    t,
+    tls.createServer(selfSigned, socket => {
+      closed = once(socket, 'close')
+      socket.on('error', () => {})
+      socket.once('data', () =>
+        socket.write('HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n')
+      )
+      t.teardown(() => socket.destroy())
+    })
+  )
+  const request = https.request(`https://127.0.0.1:${port}/`, {
+    agent: getAgents(proxy.url).https
+  })
+  request.end()
+  await once(request, 'response')
+  request.destroy()
+  await closed
+  t.true(request.destroyed)
+})
+
+test('building the agents of an https proxy does not dial it', async t => {
+  let connections = 0
+  const port = await listen(
+    t,
+    net.createServer(socket => {
+      connections++
+      socket.destroy()
+    })
+  )
+  await getAgents(`https://localhost:${port}`)
+  await new Promise(resolve => setTimeout(resolve, 100))
+  t.is(connections, 0)
+})
+
+test('an http request is forwarded with its full url and the credentials of the proxy', async t => {
+  const proxy = await runProxy(t, 'http')
+  const { body } = await through(proxy, 'http://example.com/path?q=1')
+  t.is(body, 'ok')
+  const [requestLine, ...headers] = lines(proxy.received[0])
+  t.is(requestLine, 'GET http://example.com/path?q=1 HTTP/1.1')
+  t.true(headers.includes(`Proxy-Authorization: ${BASIC_AUTH}`))
+})
+
+for (const protocol of ['http', 'https']) {
+  test(`an https request is tunnelled through an ${protocol} proxy`, async t => {
+    const [proxy, site] = [await runProxy(t, protocol), await runSecureSite(t)]
+    const { body } = await through(proxy, site.url)
+    t.is(body, 'ok')
+    const [connectLine, ...headers] = lines(proxy.received[0])
+    t.is(connectLine, `CONNECT ${site.host} HTTP/1.1`)
+    t.true(headers.includes(`proxy-authorization: ${BASIC_AUTH}`))
+    t.true(headers.includes(`authorization: ${BASIC_AUTH}`))
+    t.true(headers.includes(`host: ${site.host}`))
+    t.true(headers.includes('Connection: close'))
+    t.is(lines(site.received[0])[0], 'GET /path?q=1 HTTP/1.1')
+    t.false(site.received[0].includes(BASIC_AUTH))
+  })
+}
+
+test('an http request through an https proxy is tunnelled', async t => {
+  const proxy = await runProxy(t, 'https')
+  const site = await runServer(t, ({ res }) => res.end('site'))
+  const { body } = await through(
+    proxy,
+    `http://127.0.0.1:${new URL(site.url).port}/`
+  )
+  t.is(body, 'site')
+  t.true(proxy.received[0].startsWith('CONNECT 127.0.0.1:'))
+})
+
+test('the site receives the header names and order of the browser', async t => {
+  const [proxy, site] = [await runProxy(t, 'http'), await runSecureSite(t)]
+  await through(proxy, site.url, {
+    decompress: false,
+    headers: {
+      'accept-language': 'es',
+      'x-Custom-id': '1',
+      'user-agent': CHROME,
+      'sec-fetch-mode': 'navigate',
+      'upgrade-insecure-requests': '1'
+    }
+  })
+  const names = lines(site.received[0])
+    .slice(1)
+    .filter(Boolean)
+    .map(line => line.split(':')[0])
+  t.deepEqual(names, [
+    'Host',
+    'Connection',
+    'Content-Length',
+    'Upgrade-Insecure-Requests',
+    'User-Agent',
+    'Sec-Fetch-Mode',
+    'Accept-Language',
+    'x-custom-id'
+  ])
+})
+
+test('a body arrives whole with its length', async t => {
+  const proxy = await runProxy(t, 'https')
+  const site = await runServer(t, async ({ req, res }) => {
+    const chunks = await req.toArray()
+    res.end(`${req.headers['content-length']} ${Buffer.concat(chunks)}`)
+  })
+  const { body } = await through(
+    proxy,
+    `http://127.0.0.1:${new URL(site.url).port}/`,
+    {
+      method: 'POST',
+      body: 'hello'
+    }
+  )
+  t.is(body, '5 hello')
+  t.is(proxy.received.length, 1)
+})
+
+test('a proxy that refuses the tunnel fails with its answer', async t => {
+  const proxy = await runProxy(t, 'http', {
+    status: '407 Proxy Authentication Required'
+  })
+  const error = await t.throwsAsync(through(proxy, 'https://example.com/'))
+  t.regex(
+    error.message,
+    /The proxy responded with 407 Proxy Authentication Required/
+  )
+})
+
+test('an https proxy is dialed whatever name its certificate carries', async t => {
+  const proxy = await runProxy(t, 'https', { status: '502 Bad Gateway' })
+  const error = await t.throwsAsync(through(proxy, 'http://example.com/'))
+  t.regex(error.message, /The proxy responded with 502 Bad Gateway/)
+})
+
+test('a refused tunnel closes its connection to the proxy', async t => {
+  let closed
+  const port = await listen(
+    t,
+    net.createServer({ allowHalfOpen: true }, socket => {
+      closed = once(socket, 'end')
+      socket.once('data', () =>
+        socket.write('HTTP/1.1 407 Proxy Authentication Required\r\n\r\n')
+      )
+      t.teardown(() => socket.destroy())
+    })
+  )
+  await t.throwsAsync(
+    through({ url: `http://127.0.0.1:${port}` }, 'https://example.com/')
+  )
+  await t.notThrowsAsync(closed)
+})
+
+test('a proxy that is down fails the request', async t => {
+  const error = await t.throwsAsync(
+    through({ url: 'http://127.0.0.1:1' }, 'https://example.com/')
+  )
+  t.is(error.code, 'ECONNREFUSED')
+})
+
+test('every request opens its own connection to the proxy', async t => {
+  const proxy = await runProxy(t, 'http')
+  const agent = getAgents(proxy.url)
+  const ask = () => got('http://example.com/', { agent, retry: { limit: 0 } })
+  await ask()
+  await ask()
+  t.is(proxy.received.length, 2)
+})
+
+for (const protocol of ['http', 'https']) {
+  test(`an ${protocol} proxy without credentials gets none on a tunnel`, async t => {
+    const proxy = await runProxy(t, protocol, { credentials: '' })
+    const site = await runSecureSite(t)
+    t.is((await through(proxy, site.url)).body, 'ok')
+    t.notRegex(JSON.stringify(proxy.received), /authorization/i)
+  })
+}
+
+test('an https proxy that offers HTTP/2 is tunnelled over HTTP/1.1', async t => {
+  const protocols = []
+  const connectLines = []
+  const server = tls.createServer(
+    { ...selfSigned, ALPNProtocols: ['h2', 'http/1.1'] },
+    socket => {
+      protocols.push(socket.alpnProtocol)
+      serveRaw(connectLines)(socket)
+    }
+  )
+  const proxy = { url: `https://127.0.0.1:${await listen(t, server)}` }
+  const site = await runSecureSite(t)
+  t.is((await through(proxy, site.url)).body, 'ok')
+  t.deepEqual(protocols, [false])
+  t.is(lines(connectLines[0])[0], `CONNECT ${site.host} HTTP/1.1`)
+})
+
+test('a forwarded request to a proxy without credentials gets none', async t => {
+  const proxy = await runProxy(t, 'http', { credentials: '' })
+  await through(proxy, 'http://example.com/')
+  t.notRegex(proxy.received[0], /authorization/i)
+})
+
+test('a username or a password on its own is still sent', t => {
+  t.is(
+    basicAuth(new URL('http://user@proxy')),
+    `Basic ${Buffer.from('user:').toString('base64')}`
+  )
+  t.is(
+    basicAuth(new URL('http://:pass@proxy')),
+    `Basic ${Buffer.from(':pass').toString('base64')}`
+  )
+  t.is(basicAuth(new URL('http://proxy')), undefined)
+})
+
+test('a forwarding proxy without a port is dialed on 80, and only for http', t => {
+  t.is(getPort(new URL('http://proxy')), 80)
+  t.is(getPort(new URL('socks5://proxy:1080')), 1080)
+  t.throws(() => getPort(new URL('socks5://proxy')), {
+    message: 'Unexpected protocol: socks5:'
+  })
+})
+
+test('a proxy of an unsupported protocol and no port fails the request naming it', async t => {
+  const error = await t.throwsAsync(
+    through({ url: 'socks5://127.0.0.1' }, 'http://example.com/', {
+      timeout: { request: 3000 }
+    })
+  )
+  t.regex(error.message, /Unexpected protocol: socks5:/)
+})
+
+test('credentials that do not decode fail before any request', t => {
+  t.throws(() => getAgents('http://user:%zz@127.0.0.1:1'), { name: 'URIError' })
+})
+
+test('bytes after the answer to CONNECT fail the tunnel', async t => {
+  const proxy = await runProxy(t, 'http', { status: '200 OK\r\n\r\nextra' })
+  const error = await t.throwsAsync(through(proxy, 'https://example.com/'))
+  t.regex(error.message, /The proxy responded with 200 OK: extra/)
+})
+
+test('an IPv6 target is named between brackets', async t => {
+  const proxy = await runProxy(t, 'http', { status: '502 Bad Gateway' })
+  await t.throwsAsync(through(proxy, 'https://[2001:db8::1]/x'))
+  await through(proxy, 'http://[2001:db8::1]:81/x')
+  t.is(lines(proxy.received[0])[0], 'CONNECT [2001:db8::1]:443 HTTP/1.1')
+  t.is(lines(proxy.received[1])[0], 'GET http://[2001:db8::1]:81/x HTTP/1.1')
+})
+
+test('a connection header of the caller is kept', async t => {
+  const headers = await sendRaw(t, request => {
+    request.setHeader('connection', 'upgrade')
+    request.end()
+  })
+  t.deepEqual(
+    headers.filter(line => line.startsWith('Connection:')),
+    ['Connection: upgrade']
+  )
+})
+
+test('a request whose agent keeps no socket asks to close the connection', async t => {
+  const headers = await sendRaw(t, request => request.end())
+  t.true(headers.includes('Connection: close'))
+})
+
+test('a request whose agent keeps sockets asks to keep the connection', async t => {
+  const headers = await sendRaw(t, request => request.end(), {
+    configure: agent => (agent.maxSockets = 1)
+  })
+  t.true(headers.includes('Connection: keep-alive'))
+})
+
+const bodyHeadersOf = headers =>
+  headers.filter(line => /^(content-length|transfer-encoding):/i.test(line))
+
+for (const [name, prepare, expected] of [
+  [
+    'a declared length is sent once',
+    request => {
+      request.setHeader('content-length', 2)
+      request.end('ab')
+    },
+    ['Content-Length: 2']
+  ],
+  [
+    'a declared encoding adds no length',
+    request => {
+      request.setHeader('transfer-encoding', 'chunked')
+      request.end('ab')
+    },
+    ['Transfer-Encoding: chunked']
+  ],
+  [
+    'a body of unknown length is chunked',
+    request => request.write('ab'),
+    ['Transfer-Encoding: chunked']
+  ],
+  [
+    'a trailer makes the body chunked',
+    request => {
+      request.setHeader('trailer', 'x-checksum')
+      request.end('ab')
+    },
+    ['Transfer-Encoding: chunked']
+  ],
+  [
+    'a removed length makes the body chunked',
+    request => {
+      request.removeHeader('content-length')
+      request.end('ab')
+    },
+    ['Transfer-Encoding: chunked']
+  ],
+  [
+    'a removed encoding sends no body header',
+    request => {
+      request.removeHeader('transfer-encoding')
+      request.write('ab')
+    },
+    []
+  ]
+]) {
+  test(name, async t => {
+    t.deepEqual(bodyHeadersOf(await sendRaw(t, prepare)), expected)
+  })
+}
+
+test('a header name with an empty word between its dashes is still sent', async t => {
+  const proxy = await runProxy(t, 'http')
+  const headers = { 'a--b': '1', 'trailing-': '2' }
+  await through(proxy, 'http://example.com/', { headers })
+  t.true(lines(proxy.received[0]).includes('A--B: 1'))
+  t.true(lines(proxy.received[0]).includes('Trailing-: 2'))
+})
