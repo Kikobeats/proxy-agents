@@ -41,7 +41,7 @@ Returns `{ http, https }`, one agent for each protocol of the target.
 *Required*<br>
 Type: `URL`
 
-The proxy, `http:` or `https:`, with its credentials if it needs them.
+The proxy, `http:` or `https:`, with its credentials if it needs them. Any other protocol throws.
 
 #### options.connectTimeout
 
@@ -53,7 +53,9 @@ How long the proxy has to answer `CONNECT`, in milliseconds. Past it, the reques
 ## Behavior
 
 - An `https:` target goes through a tunnel (`CONNECT`). An `http:` target is forwarded, or tunnelled when the proxy is `https:`.
-- A request that is destroyed, aborted or timed out also closes a proxy connection that is still opening.
+- A request that is destroyed or aborted also closes a proxy connection that is still opening.
+- The `timeout` of a request is reported while the proxy connection is still opening.
+- A `GET` or any other request that carries no body by default is sent without `Content-Length: 0`.
 - The `lookup` of the request resolves the host of the proxy too, so a guarded lookup covers both.
 - The certificate of an `https:` proxy is **not** checked. The certificate of the target is, unless you turn it off.
 

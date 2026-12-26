@@ -1,13 +1,13 @@
 'use strict'
 
-const { isIPv6 } = require('node:net')
+const { urlToHttpOptions } = require('node:url')
+const { isIP, isIPv6 } = require('node:net')
 const https = require('node:https')
 const http = require('node:http')
 const tls = require('node:tls')
 
-const { getPort } = require('./proxy-url')
-
 const STATUS_OK = 200
+const HTTP_PORT = 80
 
 const authority = ({ host, port }) =>
   `${isIPv6(host) ? `[${host}]` : host}:${port}`
@@ -22,7 +22,31 @@ const connectTimeoutError = timeout =>
     code: 'ETIMEDOUT'
   })
 
+const originForm = path => {
+  if (path === '*') return ''
+  return path.startsWith('/') ? path : `/${path}`
+}
+
+const watchRequestTimeout = (request, timeout) => {
+  const { setTimeout: setSocketTimeout } = request
+  let timer
+  const arm = delay => {
+    clearTimeout(timer)
+    if (delay) timer = setTimeout(() => request.emit('timeout'), delay)
+  }
+  request.setTimeout = (delay, callback) => {
+    arm(delay)
+    return setSocketTimeout.call(request, delay, callback)
+  }
+  arm(timeout)
+  return () => {
+    clearTimeout(timer)
+    request.setTimeout = setSocketTimeout
+  }
+}
+
 const destroyTogether = (request, connectRequest) => {
+  if (request.destroyed) return connectRequest.destroy()
   const { destroy } = request
   request.destroy = error => {
     connectRequest.destroy(error)
@@ -37,24 +61,34 @@ const openTunnel = (
 ) => {
   const target = authority(options)
   const { request } = proxy.protocol === 'https:' ? https : http
+  const { hostname } = urlToHttpOptions(proxy)
   const connectRequest = request(proxy, {
     method: 'CONNECT',
     headers: connectHeaders(target, authorization),
     path: target,
     agent: false,
     lookup: options.lookup,
+    servername: isIP(hostname) ? '' : hostname,
     rejectUnauthorized: false
   })
   const timer = setTimeout(
     () => connectRequest.destroy(connectTimeoutError(connectTimeout)),
     connectTimeout
   )
+  const unwatchRequestTimeout = watchRequestTimeout(
+    options.pendingRequest,
+    options.timeout
+  )
+  const stopTimers = () => {
+    clearTimeout(timer)
+    unwatchRequestTimeout()
+  }
   destroyTogether(options.pendingRequest, connectRequest)
 
   connectRequest.once(
     'connect',
     ({ statusCode, statusMessage }, socket, head) => {
-      clearTimeout(timer)
+      stopTimers()
       if (head.length > 0 || statusCode !== STATUS_OK) {
         socket.destroy()
         return callback(
@@ -72,7 +106,7 @@ const openTunnel = (
     }
   )
   connectRequest.once('error', error => {
-    clearTimeout(timer)
+    stopTimers()
     callback(error)
   })
   connectRequest.end()
@@ -101,15 +135,13 @@ const tunnelThrough = Agent =>
 
 class ForwardAgent extends behindProxy(http.Agent) {
   addRequest (request, options) {
-    request.path = new URL(
-      `${request.protocol}//${authority(options)}${request.path}`
-    ).href
-    if (this.authorization) { request.setHeader('proxy-authorization', this.authorization) }
-    super.addRequest(request, {
-      ...options,
-      host: this.proxy.hostname,
-      port: getPort(this.proxy)
-    })
+    const { origin } = new URL(`${request.protocol}//${authority(options)}`)
+    request.path = `${origin}${originForm(request.path)}`
+    if (this.authorization) {
+      request.setHeader('proxy-authorization', this.authorization)
+    }
+    const { hostname, port = HTTP_PORT } = urlToHttpOptions(this.proxy)
+    super.addRequest(request, { ...options, host: hostname, port })
   }
 }
 
