@@ -30,8 +30,8 @@ tls.setDefaultCACertificates([
   selfSigned.cert
 ])
 
-const listen = async (t, server) => {
-  server.listen(0, '127.0.0.1')
+const listen = async (t, server, host = '127.0.0.1') => {
+  server.listen(0, host)
   await once(server, 'listening')
   t.teardown(() => server.close())
   return server.address().port
@@ -627,13 +627,11 @@ const runRecorder = async (t, host = '127.0.0.1') => {
       socket.write('HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n')
     })
   })
-  server.listen(0, host)
-  await once(server, 'listening')
-  t.teardown(() => server.close())
+  const port = await listen(t, server, host)
   const name = host.includes(':') ? `[${host}]` : host
   return {
     text: () => chunks.join(''),
-    url: `http://${CREDENTIALS}@${name}:${server.address().port}`
+    url: `http://${CREDENTIALS}@${name}:${port}`
   }
 }
 

@@ -61,16 +61,11 @@ const destroyTogether = (request, connectRequest) => {
   }
 }
 
-const openTunnel = (
-  { proxy, authorization, connectTimeout },
-  options,
-  callback
-) => {
-  const { pendingRequest } = options
+const connectRequestFor = ({ proxy, authorization }, options) => {
   const target = authority(options)
   const { request } = proxy.protocol === 'https:' ? https : http
   const { hostname } = urlToHttpOptions(proxy)
-  const connectRequest = request(proxy, {
+  return request(proxy, {
     method: 'CONNECT',
     headers: connectHeaders(target, authorization),
     path: target,
@@ -79,26 +74,16 @@ const openTunnel = (
     servername: isIP(hostname) ? '' : hostname,
     rejectUnauthorized: false
   })
-  const timer = setTimeout(
-    () => connectRequest.destroy(connectTimeoutError(connectTimeout)),
-    connectTimeout
-  )
-  const unwatchRequestTimeout = watchRequestTimeout(pendingRequest)
-  const stopTimers = () => {
-    clearTimeout(timer)
-    unwatchRequestTimeout()
-  }
-  destroyTogether(pendingRequest, connectRequest)
+}
 
-  connectRequest.once(
-    'connect',
+const acceptTunnel =
+  (options, callback) =>
     ({ statusCode, statusMessage }, socket, head) => {
-      stopTimers()
       if (head.length > 0 || statusCode !== STATUS_OK) {
         socket.destroy()
         return callback(
           new Error(
-            `The proxy responded with ${statusCode} ${statusMessage}: ${head}`
+          `The proxy responded with ${statusCode} ${statusMessage}: ${head}`
           )
         )
       }
@@ -109,7 +94,26 @@ const openTunnel = (
           : socket
       )
     }
+
+const openTunnel = (agent, options, callback) => {
+  const { pendingRequest } = options
+  const { connectTimeout } = agent
+  const connectRequest = connectRequestFor(agent, options)
+  const timer = setTimeout(
+    () => connectRequest.destroy(connectTimeoutError(connectTimeout)),
+    connectTimeout
   )
+  const unwatchRequestTimeout = watchRequestTimeout(pendingRequest)
+  const stopTimers = () => {
+    clearTimeout(timer)
+    unwatchRequestTimeout()
+  }
+  destroyTogether(pendingRequest, connectRequest)
+  const accept = acceptTunnel(options, callback)
+  connectRequest.once('connect', (response, socket, head) => {
+    stopTimers()
+    accept(response, socket, head)
+  })
   connectRequest.once('error', error => {
     stopTimers()
     callback(error)
