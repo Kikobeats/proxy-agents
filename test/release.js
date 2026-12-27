@@ -95,6 +95,19 @@ const sandbox = t => {
   return { root, sh, commit, stub, mergeElsewhere, published }
 }
 
+test('the sandbox ignores the repository a git hook points at', t => {
+  const { GIT_DIR } = process.env
+  process.env.GIT_DIR = 'elsewhere'
+  t.teardown(() => {
+    if (GIT_DIR === undefined) delete process.env.GIT_DIR
+    else process.env.GIT_DIR = GIT_DIR
+  })
+
+  const { sh } = sandbox(t)
+
+  t.is(sh('job', 'git rev-parse --git-dir'), '.git\n')
+})
+
 test('the release job is skipped only for release, docs and ci commits', t => {
   t.false(runsFor('release', 'chore(release): 1.1.0'))
   t.false(runsFor('release', 'docs: readme'))
@@ -117,7 +130,10 @@ test('the release job fetches the history and tags the next version is computed 
 
 const releaseStep = (t, { npmView, githubRelease = FOUND }) => {
   const { root, sh, commit, stub } = sandbox(t)
-  stub('pnpm', 'echo "$@" >> pnpm.log')
+  stub(
+    'pnpm',
+    `echo "$@" >> pnpm.log\n[ "$1" != release:tag ] || ${scripts['release:tag']}`
+  )
   stub('gh', `[ "$*" = 'release view v1.1.0' ] && exit ${githubRelease}`)
   stub('npm', `[ "$*" = 'view pkg@1.1.0 version' ] && exit ${npmView}`)
   writeFileSync(
@@ -125,12 +141,16 @@ const releaseStep = (t, { npmView, githubRelease = FOUND }) => {
     '{ "name": "pkg", "version": "1.1.0" }'
   )
 
-  return message => {
+  const run = message => {
     commit('job', message)
     sh('job', runOf('release', 'Release'))
     const log = join(root, 'job/pnpm.log')
     return existsSync(log) ? readFileSync(log, 'utf8') : ''
   }
+
+  const taggedSubject = () => sh('origin', 'git log -1 --format=%s v1.1.0')
+
+  return Object.assign(run, { sh, taggedSubject })
 }
 
 const FOUND = 0
@@ -145,17 +165,28 @@ test('the release step does not publish a published release again', t => {
 })
 
 test('the release step publishes a release that never reached npm', t => {
-  t.is(
-    releaseStep(t, { npmView: NOT_FOUND })('chore(release): 1.1.0'),
-    'release:publish\n'
-  )
+  const step = releaseStep(t, { npmView: NOT_FOUND })
+  t.is(step('chore(release): 1.1.0'), 'release:tag\nrelease:publish\n')
+})
+
+test('the release step pushes the tag on the release commit', t => {
+  const step = releaseStep(t, { npmView: NOT_FOUND })
+  step('chore(release): 1.1.0')
+  t.is(step.taggedSubject(), 'chore(release): 1.1.0\n')
+})
+
+test('the release step keeps the tag a failed run already made', t => {
+  const step = releaseStep(t, { npmView: NOT_FOUND })
+  step.sh('job', 'git tag -a v1.1.0 -m v1.1.0')
+  t.is(step('chore(release): 1.1.0'), 'release:publish\n')
+  t.is(step.taggedSubject(), 'feat: first\n')
 })
 
 test('the release step creates the GitHub release a failed run left out', t => {
   const step = releaseStep(t, { npmView: NOT_FOUND, githubRelease: NOT_FOUND })
   t.is(
     step('chore(release): 1.1.0'),
-    'release:github --tagName=v1.1.0\nrelease:publish\n'
+    'release:tag\nrelease:github --tagName=v1.1.0\nrelease:publish\n'
   )
 })
 

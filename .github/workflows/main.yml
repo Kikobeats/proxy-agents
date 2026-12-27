@@ -90,6 +90,8 @@ jobs:
             echo "tip is already a published release — nothing to publish"
           else
             tag="v$(node -p "require('./package.json').version")"
+            git rev-parse -q --verify "refs/tags/$tag" || pnpm release:tag
+            git push origin "$tag"
             gh release view "$tag" || pnpm release:github --tagName="$tag"
             pnpm release:publish
           fi
