@@ -160,7 +160,17 @@ test('the release step releases a commit that is not a release', t => {
 })
 
 test('the release step does not publish a published release again', t => {
-  t.is(releaseStep(t, { npmView: FOUND })('chore(release): 1.1.0'), '')
+  const step = releaseStep(t, { npmView: FOUND })
+  t.is(step('chore(release): 1.1.0'), 'release:tag\n')
+})
+
+test('the release step completes a release that was published by hand', t => {
+  const step = releaseStep(t, { npmView: FOUND, githubRelease: NOT_FOUND })
+  t.is(
+    step('chore(release): 1.1.0'),
+    'release:tag\nrelease:github --tagName=v1.1.0\n'
+  )
+  t.is(step.taggedSubject(), 'chore(release): 1.1.0\n')
 })
 
 test('the release step publishes a release that never reached npm', t => {

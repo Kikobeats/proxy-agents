@@ -86,12 +86,10 @@ jobs:
         run: |
           if ! git log -1 --format='%s' | grep -qE '^chore\(release\)'; then
             pnpm release
-          elif npm view "$(node -p "const { name, version } = require('./package.json'); name + '@' + version")" version; then
-            echo "tip is already a published release — nothing to publish"
           else
             tag="v$(node -p "require('./package.json').version")"
             git rev-parse -q --verify "refs/tags/$tag" || pnpm release:tag
             git push origin "$tag"
             gh release view "$tag" || pnpm release:github --tagName="$tag"
-            pnpm release:publish
+            npm view "$(node -p "const { name, version } = require('./package.json'); name + '@' + version")" version || pnpm release:publish
           fi
