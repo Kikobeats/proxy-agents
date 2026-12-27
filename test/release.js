@@ -15,6 +15,9 @@ const { runInNewContext } = require('node:vm')
 
 const { devDependencies, scripts } = require('../package.json')
 
+const FOUND = 0
+const NOT_FOUND = 1
+
 const workflow = readFileSync(
   join(__dirname, '../.github/workflows/main.yml'),
   'utf8'
@@ -152,9 +155,6 @@ const releaseStep = (t, { npmView, githubRelease = FOUND }) => {
   return Object.assign(run, { sh, taggedSubject })
 }
 
-const FOUND = 0
-const NOT_FOUND = 1
-
 test('the release step releases a commit that is not a release', t => {
   t.is(releaseStep(t, { npmView: FOUND })('fix: newer'), 'release\n')
 })
@@ -162,6 +162,12 @@ test('the release step releases a commit that is not a release', t => {
 test('the release step does not publish a published release again', t => {
   const step = releaseStep(t, { npmView: FOUND })
   t.is(step('chore(release): 1.1.0'), 'release:tag\n')
+})
+
+test('the release step does nothing for a complete release', t => {
+  const step = releaseStep(t, { npmView: FOUND })
+  step.sh('job', 'git tag -a v1.1.0 -m v1.1.0')
+  t.is(step('chore(release): 1.1.0'), '')
 })
 
 test('the release step completes a release that was published by hand', t => {
