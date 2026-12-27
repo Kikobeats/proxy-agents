@@ -98,14 +98,13 @@ const sandbox = t => {
 test('the sandbox ignores the repository a git hook points at', t => {
   const { GIT_DIR } = process.env
   process.env.GIT_DIR = 'elsewhere'
-  t.teardown(() => {
+  try {
+    const { sh } = sandbox(t)
+    t.is(sh('job', 'git rev-parse --git-dir'), '.git\n')
+  } finally {
     if (GIT_DIR === undefined) delete process.env.GIT_DIR
     else process.env.GIT_DIR = GIT_DIR
-  })
-
-  const { sh } = sandbox(t)
-
-  t.is(sh('job', 'git rev-parse --git-dir'), '.git\n')
+  }
 })
 
 test('the release job is skipped only for release, docs and ci commits', t => {
