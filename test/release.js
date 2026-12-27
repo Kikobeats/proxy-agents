@@ -13,7 +13,7 @@ const { tmpdir } = require('node:os')
 const { delimiter, join } = require('node:path')
 const { runInNewContext } = require('node:vm')
 
-const { scripts } = require('../package.json')
+const { devDependencies, scripts } = require('../package.json')
 
 const workflow = readFileSync(
   join(__dirname, '../.github/workflows/main.yml'),
@@ -182,6 +182,12 @@ test('a job with no new contributors passes when master moved', t => {
   sh('job', runOf('contributors', 'Push changes'))
 
   t.deepEqual(published(), ['fix: merged meanwhile', 'feat: first'])
+})
+
+test('the changelog preset is a declared dependency', t => {
+  const [, preset] = scripts['release:changelog'].match(/-p (\S+)/)
+
+  t.truthy(devDependencies[`conventional-changelog-${preset}`])
 })
 
 test('a rejected release push leaves no tag behind', t => {
