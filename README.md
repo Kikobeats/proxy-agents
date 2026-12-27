@@ -61,4 +61,7 @@ How long the proxy has to answer `CONNECT`, in milliseconds. Past it, the reques
 
 ## License
 
-**@kikobeats/proxy-agents** © [Kiko Beats](https://kikobeats.com), released under the [MIT](https://github.com/Kikobeats/proxy-agents/blob/master/LICENSE.md) License.
+**@kikobeats/proxy-agents** © [Kiko Beats](https://kikobeats.com), released under the [MIT](https://github.com/Kikobeats/proxy-agents/blob/master/LICENSE.md) License.<br>
+Authored and maintained by [Kiko Beats](https://kikobeats.com) with help from [contributors](https://github.com/Kikobeats/proxy-agents/contributors).
+
+> [kikobeats.com](https://kikobeats.com) · GitHub [Kiko Beats](https://github.com/Kikobeats) · X [@Kikobeats](https://x.com/Kikobeats)
