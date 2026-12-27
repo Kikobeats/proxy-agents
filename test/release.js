@@ -108,11 +108,12 @@ test('the release job fetches the history and tags the next version is computed 
   )
 })
 
-const releaseStep = (t, { npmView }) => {
+const releaseStep = (t, { npmView, githubRelease = FOUND }) => {
   const { root, sh, commit } = sandbox(t)
   const stub = (name, body) =>
     writeFileSync(join(root, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
   stub('pnpm', 'echo "$@" >> pnpm.log')
+  stub('gh', `[ "$*" = 'release view v1.1.0' ] && exit ${githubRelease}`)
   stub('npm', `[ "$*" = 'view pkg@1.1.0 version' ] && exit ${npmView}`)
   writeFileSync(
     join(root, 'job/package.json'),
@@ -127,22 +128,27 @@ const releaseStep = (t, { npmView }) => {
   }
 }
 
-const PUBLISHED = 0
-const NOT_PUBLISHED = 1
+const FOUND = 0
+const NOT_FOUND = 1
 
 test('the release step releases a commit that is not a release', t => {
-  t.is(releaseStep(t, { npmView: PUBLISHED })('fix: newer'), 'release\n')
+  t.is(releaseStep(t, { npmView: FOUND })('fix: newer'), 'release\n')
 })
 
 test('the release step does not publish a published release again', t => {
-  t.is(releaseStep(t, { npmView: PUBLISHED })('chore(release): 1.1.0'), '')
+  t.is(releaseStep(t, { npmView: FOUND })('chore(release): 1.1.0'), '')
 })
 
 test('the release step publishes a release that never reached npm', t => {
   t.is(
-    releaseStep(t, { npmView: NOT_PUBLISHED })('chore(release): 1.1.0'),
+    releaseStep(t, { npmView: NOT_FOUND })('chore(release): 1.1.0'),
     'exec ci-publish\n'
   )
+})
+
+test('the release step creates the GitHub release a failed run left out', t => {
+  const step = releaseStep(t, { npmView: NOT_FOUND, githubRelease: NOT_FOUND })
+  t.is(step('chore(release): 1.1.0'), 'release:github\nexec ci-publish\n')
 })
 
 test('contributors are pushed when master moved during the job', t => {

@@ -89,5 +89,6 @@ jobs:
           elif npm view "$(node -p "const { name, version } = require('./package.json'); name + '@' + version")" version; then
             echo "tip is already a published release — nothing to publish"
           else
+            gh release view "v$(node -p "require('./package.json').version")" || pnpm release:github
             pnpm exec ci-publish
           fi
