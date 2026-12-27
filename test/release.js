@@ -504,6 +504,10 @@ test('the changelog preset is a declared dependency', t => {
   t.truthy(pkg.devDependencies[`conventional-changelog-${preset}`])
 })
 
+test('every sandbox path has a space in its own name', t => {
+  t.true(path.basename(tmpdir(t)).includes(' '))
+})
+
 test('only the git variables are stripped from the environment', t => {
   t.deepEqual(
     withoutGitVariables({
