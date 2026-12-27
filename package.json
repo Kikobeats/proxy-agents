@@ -2,7 +2,7 @@
   "name": "@kikobeats/proxy-agents",
   "description": "HTTP and HTTPS agents that send a request through a proxy with the header names and order of a browser.",
   "homepage": "https://github.com/Kikobeats/proxy-agents",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "main": "src/index.js",
   "author": {
     "email": "josefrancisco.verdu@gmail.com",
