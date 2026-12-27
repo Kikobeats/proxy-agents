@@ -11,6 +11,8 @@ const pkg = require('../package.json')
 
 const exec = promisify(execFile)
 const ROOT = path.join(__dirname, '..')
+const CALLS = '.git/calls'
+const SANDBOX_PREFIX_WITH_SPACE = 'automate release-'
 
 const workflow = fs.readFileSync(
   path.join(ROOT, '.github/workflows/main.yml'),
@@ -62,7 +64,7 @@ const commit = (cwd, message) =>
   git(cwd, 'commit', '-q', '--allow-empty', '-m', message)
 
 const tmpdir = t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'automate-release-'))
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), SANDBOX_PREFIX_WITH_SPACE))
   t.teardown(() => fs.rmSync(dir, { recursive: true, force: true }))
   return dir
 }
@@ -122,8 +124,8 @@ const releaseStep = async (
   } = {}
 ) => {
   const dir = tmpdir(t)
-  const calls = path.join(dir, '.git', 'calls')
-  const record = name => `echo "${name} $*" >> ${calls}`
+  const calls = path.join(dir, CALLS)
+  const record = name => `echo "${name} $*" >> ${CALLS}`
   await git(dir, 'init', '-q')
   await commit(dir, 'feat: guard')
   const sha = await git(dir, 'rev-parse', 'HEAD')
@@ -173,11 +175,11 @@ case $2 in view) exit ${announced ? 0 : 1} ;; create) exit ${creation} ;; esac`
     dir,
     'pnpm',
     `${record('pnpm')}
-git log -1 --format='tree %s' >> ${calls}
-[ ! -e dist ] || echo "stale dist" >> ${calls}
-[ -n "$GH_TOKEN$NPM_TOKEN" ] || echo "without tokens" >> ${calls}
+git log -1 --format='tree %s' >> ${CALLS}
+[ ! -e dist ] || echo "stale dist" >> ${CALLS}
+[ -n "$GH_TOKEN$NPM_TOKEN" ] || echo "without tokens" >> ${CALLS}
 case $1 in
-  exec) echo "dist-tag $npm_config_tag" >> ${calls}; exit ${ciPublish} ;;
+  exec) echo "dist-tag $npm_config_tag" >> ${CALLS}; exit ${ciPublish} ;;
   publish) exit ${pnpmPublish} ;;
   test) exit ${tagTests} ;;
 esac`
@@ -472,17 +474,18 @@ for (const { title, failing, expected, fails = false } of [
 ]) {
   test(title, async t => {
     const dir = tmpdir(t)
-    const calls = path.join(dir, 'calls')
+    const log = 'calls'
+    const calls = path.join(dir, log)
     const patterns = [...failing, "''"].join('|')
     stub(
       dir,
       'pnpm',
-      `echo "pnpm $*" >> ${calls}\ncase $1 in ${patterns}) exit 1 ;; esac`
+      `echo "pnpm $*" >> ${log}\ncase $1 in ${patterns}) exit 1 ;; esac`
     )
     stub(
       dir,
       'ci-publish',
-      `echo ci-publish >> ${calls}; exit ${Number(
+      `echo ci-publish >> ${log}; exit ${Number(
         failing.includes('ci-publish')
       )}`
     )
@@ -499,6 +502,10 @@ for (const { title, failing, expected, fails = false } of [
 test('the changelog preset is a declared dependency', t => {
   const [, preset] = pkg.scripts['release:changelog'].match(/-p (\S+)/)
   t.truthy(pkg.devDependencies[`conventional-changelog-${preset}`])
+})
+
+test('every sandbox path has a space in its own name', t => {
+  t.true(path.basename(tmpdir(t)).includes(' '))
 })
 
 test('only the git variables are stripped from the environment', t => {
@@ -531,6 +538,6 @@ test.serial(
 
     t.is(await git(inner, 'log', '-1', '--format=%s'), 'feat: sandbox')
     t.true(fs.existsSync(path.join(inner, '.git')))
-    t.is(fs.readdirSync(path.join(outer, '.git/refs/heads')).length, 0)
+    t.is(await git(outer, 'for-each-ref'), '')
   }
 )
