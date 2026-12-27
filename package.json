@@ -29,7 +29,7 @@
     "tunnel"
   ],
   "dependencies": {
-    "header-generator": "~2.1.91"
+    "header-generator": "~3.0.0"
   },
   "devDependencies": {
     "@commitlint/cli": "latest",
