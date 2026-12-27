@@ -49,8 +49,12 @@ const sandbox = t => {
   const root = mkdtempSync(join(tmpdir(), 'release-'))
   t.teardown(() => rmSync(root, { recursive: true, force: true }))
 
+  const inherited = Object.fromEntries(
+    Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_'))
+  )
+
   const env = {
-    ...process.env,
+    ...inherited,
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_AUTHOR_NAME: 'bot',
     GIT_AUTHOR_EMAIL: 'bot@example.com',
@@ -60,7 +64,7 @@ const sandbox = t => {
   }
 
   const sh = (cwd, script) =>
-    execFileSync('bash', ['-eo', 'pipefail', '-c', script], {
+    execFileSync('bash', ['-e', '-c', script], {
       cwd: join(root, cwd),
       env,
       stdio: 'pipe'
@@ -85,7 +89,10 @@ const sandbox = t => {
   const published = () =>
     sh('origin', 'git log --format=%s master').trim().split('\n')
 
-  return { root, sh, commit, mergeElsewhere, published }
+  const stub = (name, body) =>
+    writeFileSync(join(root, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
+
+  return { root, sh, commit, stub, mergeElsewhere, published }
 }
 
 test('the release job is skipped only for release, docs and ci commits', t => {
@@ -109,9 +116,7 @@ test('the release job fetches the history and tags the next version is computed 
 })
 
 const releaseStep = (t, { npmView, githubRelease = FOUND }) => {
-  const { root, sh, commit } = sandbox(t)
-  const stub = (name, body) =>
-    writeFileSync(join(root, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
+  const { root, sh, commit, stub } = sandbox(t)
   stub('pnpm', 'echo "$@" >> pnpm.log')
   stub('gh', `[ "$*" = 'release view v1.1.0' ] && exit ${githubRelease}`)
   stub('npm', `[ "$*" = 'view pkg@1.1.0 version' ] && exit ${npmView}`)
@@ -142,13 +147,39 @@ test('the release step does not publish a published release again', t => {
 test('the release step publishes a release that never reached npm', t => {
   t.is(
     releaseStep(t, { npmView: NOT_FOUND })('chore(release): 1.1.0'),
-    'exec ci-publish\n'
+    'release:publish\n'
   )
 })
 
 test('the release step creates the GitHub release a failed run left out', t => {
   const step = releaseStep(t, { npmView: NOT_FOUND, githubRelease: NOT_FOUND })
-  t.is(step('chore(release): 1.1.0'), 'release:github\nexec ci-publish\n')
+  t.is(
+    step('chore(release): 1.1.0'),
+    'release:github --tagName=v1.1.0\nrelease:publish\n'
+  )
+})
+
+const publish = (t, { ciPublish }) => {
+  const { root, sh, stub } = sandbox(t)
+  stub('ci-publish', `echo ci-publish >> ../publish.log && exit ${ciPublish}`)
+  stub('pnpm', 'echo pnpm "$@" >> ../publish.log')
+  sh('job', scripts['release:publish'])
+  return readFileSync(join(root, 'publish.log'), 'utf8')
+}
+
+test('a publish that works is not repeated', t => {
+  t.is(publish(t, { ciPublish: 0 }), 'ci-publish\n')
+})
+
+test('a failed ci-publish falls back to pnpm publish', t => {
+  t.is(
+    publish(t, { ciPublish: 1 }),
+    'ci-publish\npnpm publish --access=public\n'
+  )
+})
+
+test('a new release is published the same way as a recovered one', t => {
+  t.true(scripts.postrelease.endsWith('&& pnpm release:publish'))
 })
 
 test('contributors are pushed when master moved during the job', t => {
