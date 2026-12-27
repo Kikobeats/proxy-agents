@@ -474,17 +474,20 @@ for (const { title, failing, expected, fails = false } of [
 ]) {
   test(title, async t => {
     const dir = tmpdir(t)
-    const calls = path.join(dir, 'calls')
+    const log = 'calls'
+    const calls = path.join(dir, log)
     const patterns = [...failing, "''"].join('|')
     stub(
       dir,
       'pnpm',
-      `echo "pnpm $*" >> calls\ncase $1 in ${patterns}) exit 1 ;; esac`
+      `echo "pnpm $*" >> ${log}\ncase $1 in ${patterns}) exit 1 ;; esac`
     )
     stub(
       dir,
       'ci-publish',
-      `echo ci-publish >> calls; exit ${Number(failing.includes('ci-publish'))}`
+      `echo ci-publish >> ${log}; exit ${Number(
+        failing.includes('ci-publish')
+      )}`
     )
 
     const release = run(dir, 'sh', ['-c', pkg.scripts.postrelease], {
