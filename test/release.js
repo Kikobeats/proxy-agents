@@ -3,7 +3,6 @@
 const { default: test } = require('ava')
 const { execFileSync } = require('node:child_process')
 const {
-  chmodSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -12,6 +11,7 @@ const {
 } = require('node:fs')
 const { tmpdir } = require('node:os')
 const { delimiter, join } = require('node:path')
+const { runInNewContext } = require('node:vm')
 
 const { scripts } = require('../package.json')
 
@@ -42,11 +42,7 @@ const conditionOf = job => {
 const runsFor = (job, message) => {
   const startsWith = (value, prefix) =>
     value.toLowerCase().startsWith(prefix.toLowerCase())
-  // eslint-disable-next-line no-new-func
-  return new Function('message', 'startsWith', `return ${conditionOf(job)}`)(
-    message,
-    startsWith
-  )
+  return runInNewContext(conditionOf(job), { message, startsWith })
 }
 
 const sandbox = t => {
@@ -76,10 +72,7 @@ const sandbox = t => {
       `echo ${file} >> ${file} && git add ${file} && git commit -qm '${message}'`
     )
 
-  sh(
-    '.',
-    'git init -q --bare -b master origin && git clone -q origin job 2>/dev/null'
-  )
+  sh('.', 'git init -q --bare -b master origin && git clone -q origin job')
   commit('job', 'feat: first')
   sh('job', 'git push -q origin HEAD:master')
   sh('.', 'git clone -q origin other')
@@ -115,18 +108,41 @@ test('the release job fetches the history and tags the next version is computed 
   )
 })
 
-test('the release step does not publish on top of a release commit', t => {
+const releaseStep = (t, { npmView }) => {
   const { root, sh, commit } = sandbox(t)
-  writeFileSync(join(root, 'pnpm'), '#!/bin/sh\ntouch published\n')
-  chmodSync(join(root, 'pnpm'), 0o755)
+  const stub = (name, body) =>
+    writeFileSync(join(root, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
+  stub('pnpm', 'echo "$@" >> pnpm.log')
+  stub('npm', `[ "$*" = 'view pkg@1.1.0 version' ] && exit ${npmView}`)
+  writeFileSync(
+    join(root, 'job/package.json'),
+    '{ "name": "pkg", "version": "1.1.0" }'
+  )
 
-  commit('job', 'chore(release): 1.1.0')
-  sh('job', runOf('release', 'Release'))
-  t.false(existsSync(join(root, 'job/published')))
+  return message => {
+    commit('job', message)
+    sh('job', runOf('release', 'Release'))
+    const log = join(root, 'job/pnpm.log')
+    return existsSync(log) ? readFileSync(log, 'utf8') : ''
+  }
+}
 
-  commit('job', 'fix: newer')
-  sh('job', runOf('release', 'Release'))
-  t.true(existsSync(join(root, 'job/published')))
+const PUBLISHED = 0
+const NOT_PUBLISHED = 1
+
+test('the release step releases a commit that is not a release', t => {
+  t.is(releaseStep(t, { npmView: PUBLISHED })('fix: newer'), 'release\n')
+})
+
+test('the release step does not publish a published release again', t => {
+  t.is(releaseStep(t, { npmView: PUBLISHED })('chore(release): 1.1.0'), '')
+})
+
+test('the release step publishes a release that never reached npm', t => {
+  t.is(
+    releaseStep(t, { npmView: NOT_PUBLISHED })('chore(release): 1.1.0'),
+    'exec ci-publish\n'
+  )
 })
 
 test('contributors are pushed when master moved during the job', t => {
@@ -141,6 +157,16 @@ test('contributors are pushed when master moved during the job', t => {
     'fix: merged meanwhile',
     'feat: first'
   ])
+})
+
+test('a half finished contributors step does not block the push', t => {
+  const { root, sh, mergeElsewhere, published } = sandbox(t)
+  writeFileSync(join(root, 'job/file'), 'left behind by finepack')
+  mergeElsewhere()
+
+  sh('job', runOf('contributors', 'Push changes'))
+
+  t.deepEqual(published(), ['fix: merged meanwhile', 'feat: first'])
 })
 
 test('a job with no new contributors passes when master moved', t => {

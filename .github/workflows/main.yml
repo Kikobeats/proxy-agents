@@ -84,8 +84,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          if git log -1 --format='%s' | grep -qE '^chore\(release\)'; then
-            echo "tip is already a release commit — nothing to publish"
-            exit 0
+          if ! git log -1 --format='%s' | grep -qE '^chore\(release\)'; then
+            pnpm release
+          elif npm view "$(node -p "const { name, version } = require('./package.json'); name + '@' + version")" version; then
+            echo "tip is already a published release — nothing to publish"
+          else
+            pnpm exec ci-publish
           fi
-          pnpm release
